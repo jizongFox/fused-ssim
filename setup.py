@@ -181,7 +181,9 @@ setup(
             extra_compile_args=compiler_args,
             extra_link_args=link_args,
             define_macros=(
-                [("FUSED_SSIM_WITH_CUDA", None)] if extension_file == "ssim.cu" else []
+                [("FUSED_SSIM_WITH_CUDA", None)]
+                if extension_file == "ssim.cu" and not torch.version.hip
+                else []
             ),
         )
     ],

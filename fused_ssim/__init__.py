@@ -94,5 +94,11 @@ class _FusedSSIMMean(torch.autograd.Function):
 
 
 def fused_ssim_mean(img1, img2):
-    """CUDA float32 SSIM mean with zero padding and precomputed first-order gradients."""
+    """Mean SSIM with zero padding on NVIDIA CUDA.
+
+    Both inputs must be dense, nonempty float32 NCHW tensors with matching
+    shapes on the same CUDA device. Either input supports first-order gradients.
+    """
+    if torch.version.cuda is None or not (img1.is_cuda and img2.is_cuda):
+        raise RuntimeError("fused_ssim_mean requires NVIDIA CUDA tensors")
     return _FusedSSIMMean.apply(img1, img2, torch.is_grad_enabled())

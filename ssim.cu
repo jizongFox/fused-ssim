@@ -2,11 +2,14 @@
 #include <cooperative_groups.h>
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <iostream>
 #include <c10/cuda/CUDAGuard.h>
+#ifdef FUSED_SSIM_WITH_CUDA
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cub/block/block_reduce.cuh>
+#endif
 
 namespace cg = cooperative_groups;
 
@@ -46,13 +49,13 @@ __constant__ float cGauss[11] = {
 // ------------------------------------------
 __device__ __forceinline__ float get_pix_value(
     const float* img, 
-    int b, int c, int y, int x,
+    int b, int c, int64_t y, int64_t x,
     int CH, int H, int W
 ) {
     if (x < 0 || x >= W || y < 0 || y >= H) {
         return 0.0f;
     }
-    return img[b * CH * H * W + c * H * W + y * W + x];
+    return img[b * CH * H * W + c * H * W + static_cast<int>(y) * W + static_cast<int>(x)];
 }
 
 // ------------------------------------------
@@ -83,7 +86,6 @@ __global__ void fusedssimCUDA(
     const int bIdx   = block.group_index().z;  // batch index
     const int pix_y  = block.group_index().y * BLOCK_Y + block.thread_index().y;
     const int pix_x  = block.group_index().x * BLOCK_X + block.thread_index().x;
-    const int pix_id = pix_y * W + pix_x;
     const int num_pix = H * W;
 
     // Shared memory for the tile (img1, img2)
@@ -103,16 +105,16 @@ __global__ void fusedssimCUDA(
             const int threads = BLOCK_X * BLOCK_Y;
             const int steps = (tileSize + threads - 1) / threads;
 
-            const int tileStartY = block.group_index().y * BLOCK_Y;
-            const int tileStartX = block.group_index().x * BLOCK_X;
+            const int64_t tileStartY = block.group_index().y * BLOCK_Y;
+            const int64_t tileStartX = block.group_index().x * BLOCK_X;
 
             for (int s = 0; s < steps; ++s) {
                 int tid = s * threads + block.thread_rank();
                 if (tid < tileSize) {
                     int local_y = tid / SHARED_X;
                     int local_x = tid % SHARED_X;
-                    int gy = tileStartY + local_y - HALO;
-                    int gx = tileStartX + local_x - HALO;
+                    int64_t gy = tileStartY + local_y - HALO;
+                    int64_t gx = tileStartX + local_x - HALO;
 
                     float X = get_pix_value(img1, bIdx, c, gy, gx, CH, H, W);
                     float Y = get_pix_value(img2, bIdx, c, gy, gx, CH, H, W);
@@ -262,6 +264,7 @@ __global__ void fusedssimCUDA(
 
                 float val = (C_ * D_) / (A * B);
 
+                int pix_id = pix_y * W + pix_x;
                 int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
                 if constexpr (ReduceMean) {
                     pixel_sum += val;
@@ -293,6 +296,7 @@ __global__ void fusedssimCUDA(
             }
         }
     }
+#ifdef FUSED_SSIM_WITH_CUDA
     if constexpr (ReduceMean) {
         using BlockSum = cub::BlockReduce<float, BLOCK_X, cub::BLOCK_REDUCE_WARP_REDUCTIONS, BLOCK_Y>;
         __shared__ typename BlockSum::TempStorage reduction;
@@ -301,6 +305,7 @@ __global__ void fusedssimCUDA(
             ssim_map[(bIdx * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = sum;
         }
     }
+#endif
 }
 
 // ------------------------------------------
@@ -327,7 +332,6 @@ __global__ void fusedssim_backwardCUDA(
 
     const int pix_y  = block.group_index().y * BLOCK_Y + block.thread_index().y;
     const int pix_x  = block.group_index().x * BLOCK_X + block.thread_index().x;
-    const int pix_id = pix_y * W + pix_x;
     const int num_pix = H * W;
     const int bIdx   = block.group_index().z;
 
@@ -345,8 +349,8 @@ __global__ void fusedssim_backwardCUDA(
 
         // (1) Load + fuse multiplication
         {
-            const int start_y = block.group_index().y * BLOCK_Y;
-            const int start_x = block.group_index().x * BLOCK_X;
+            const int64_t start_y = block.group_index().y * BLOCK_Y;
+            const int64_t start_x = block.group_index().x * BLOCK_X;
 
             int tid = threadIdx.y * blockDim.x + threadIdx.x;
             int warp_id = tid / 32;
@@ -355,9 +359,9 @@ __global__ void fusedssim_backwardCUDA(
             int num_warps = (totalThreads + 31) / 32;
 
             for (int row = warp_id; row < SHARED_Y; row += num_warps) {
-                int gy = start_y + row - HALO;
+                int64_t gy = start_y + row - HALO;
                 for (int col = lane_id; col < SHARED_X; col += 32) {
-                    int gx = start_x + col - HALO;
+                    int64_t gx = start_x + col - HALO;
 
                     float chain = ReduceMean ? mean_weight : get_pix_value(dL_dmap, bIdx, c, gy, gx, CH, H, W);
                     float vmu   = get_pix_value(dm_dmu1,      bIdx, c, gy, gx, CH, H, W);
@@ -445,6 +449,7 @@ __global__ void fusedssim_backwardCUDA(
             // final accumulation
             float dL_dpix = sum0 + (2.f * p1) * sum1 + (p2) * sum2;
 
+            int pix_id = pix_y * W + pix_x;
             int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
             dL_dimg1[out_idx] = dL_dpix;
         }
@@ -476,7 +481,6 @@ __global__ void fusedssim_backward_img2_CUDA(
 
     const int pix_y  = block.group_index().y * BLOCK_Y + block.thread_index().y;
     const int pix_x  = block.group_index().x * BLOCK_X + block.thread_index().x;
-    const int pix_id = pix_y * W + pix_x;
     const int num_pix = H * W;
     const int bIdx   = block.group_index().z;
 
@@ -494,8 +498,8 @@ __global__ void fusedssim_backward_img2_CUDA(
 
         // (1) Load + fuse multiplication
         {
-            const int start_y = block.group_index().y * BLOCK_Y;
-            const int start_x = block.group_index().x * BLOCK_X;
+            const int64_t start_y = block.group_index().y * BLOCK_Y;
+            const int64_t start_x = block.group_index().x * BLOCK_X;
 
             int tid = threadIdx.y * blockDim.x + threadIdx.x;
             int warp_id = tid / 32;
@@ -504,9 +508,9 @@ __global__ void fusedssim_backward_img2_CUDA(
             int num_warps = (totalThreads + 31) / 32;
 
             for (int row = warp_id; row < SHARED_Y; row += num_warps) {
-                int gy = start_y + row - HALO;
+                int64_t gy = start_y + row - HALO;
                 for (int col = lane_id; col < SHARED_X; col += 32) {
-                    int gx = start_x + col - HALO;
+                    int64_t gx = start_x + col - HALO;
 
                     float chain = get_pix_value(dL_dmap,      bIdx, c, gy, gx, CH, H, W);
                     float vmu   = get_pix_value(dm_dmu2,      bIdx, c, gy, gx, CH, H, W);
@@ -594,6 +598,7 @@ __global__ void fusedssim_backward_img2_CUDA(
             // final accumulation for img2
             float dL_dpix = sum0 + (2.f * p2) * sum1 + (p1) * sum2;
 
+            int pix_id = pix_y * W + pix_x;
             int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
             dL_dimg2[out_idx] = dL_dpix;
         }
@@ -651,6 +656,7 @@ fusedssim(
     return std::make_tuple(ssim_map, dm_dmu1, dm_dsigma1_sq, dm_dsigma12, dm_dmu2, dm_dsigma2_sq);
 }
 
+#ifdef FUSED_SSIM_WITH_CUDA
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fusedssim_mean_forward(
     float C1, float C2, const torch::Tensor& img1, const torch::Tensor& img2,
     bool grad_img1, bool grad_img2
@@ -658,6 +664,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fusedssim_mean_forward(
     TORCH_CHECK(img1.is_cuda() && img1.device() == img2.device(), "Images must share a CUDA device");
     TORCH_CHECK(img1.scalar_type() == torch::kFloat32 && img2.scalar_type() == torch::kFloat32,
                 "Expected float32 images");
+    TORCH_CHECK(img1.layout() == torch::kStrided && img2.layout() == torch::kStrided,
+                "Expected dense strided images");
     TORCH_CHECK(img1.dim() == 4 && img1.sizes() == img2.sizes() && img1.numel() > 0,
                 "Expected matching nonempty NCHW images");
     TORCH_CHECK(img1.numel() <= INT_MAX && img1.size(0) <= 65535 &&
@@ -705,6 +713,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fusedssim_mean_forward(
     }
     return {mean, grad1, grad2};
 }
+#endif
 
 // ------------------------------------------
 // PyTorch Interface (Backward)
