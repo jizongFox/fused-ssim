@@ -68,3 +68,37 @@ def fused_ssim(img1, img2, padding="same", train=True):
     img1 = img1.contiguous()
     map = FusedSSIMMap.apply(C1, C2, img1, img2, padding, train)
     return map.mean()
+
+
+class _FusedSSIMMean(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, img1, img2, grad_enabled):
+        from fused_ssim_cuda import fusedssim_mean_forward
+
+        grad1, grad2 = ctx.needs_input_grad[:2]
+        mean, image_grad, target_grad = fusedssim_mean_forward(
+            0.01**2, 0.03**2, img1, img2, grad_enabled and grad1, grad_enabled and grad2
+        )
+        ctx.save_for_backward(image_grad, target_grad)
+        return mean
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        image_grad, target_grad = ctx.saved_tensors
+        return (
+            None if image_grad is None else grad_output * image_grad,
+            None if target_grad is None else grad_output * target_grad,
+            None,
+        )
+
+
+def fused_ssim_mean(img1, img2):
+    """Mean SSIM with zero padding on NVIDIA CUDA.
+
+    Both inputs must be dense, nonempty float32 NCHW tensors with matching
+    shapes on the same CUDA device. Either input supports first-order gradients.
+    """
+    if torch.version.cuda is None or not (img1.is_cuda and img2.is_cuda):
+        raise RuntimeError("fused_ssim_mean requires NVIDIA CUDA tensors")
+    return _FusedSSIMMean.apply(img1, img2, torch.is_grad_enabled())

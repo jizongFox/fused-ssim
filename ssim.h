@@ -4,6 +4,13 @@
 #include <tuple>
 #include <string>
 
+#ifdef FUSED_SSIM_WITH_CUDA
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fusedssim_mean_forward(
+    float C1, float C2, const torch::Tensor& img1, const torch::Tensor& img2,
+    bool grad_img1, bool grad_img2
+);
+#endif
+
 std::tuple<torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor>
 fusedssim(
     float C1,
