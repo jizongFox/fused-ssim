@@ -668,8 +668,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fusedssim_mean_forward(
     const int B = img1.size(0), CH = img1.size(1), H = img1.size(2), W = img1.size(3);
     const dim3 grid((W - 1) / BLOCK_X + 1, (H - 1) / BLOCK_Y + 1, B);
     const dim3 block(BLOCK_X, BLOCK_Y);
-    const auto source = img1.contiguous();
-    const auto target = img2.contiguous();
+    const auto source = img1.resolve_neg().contiguous();
+    const auto target = img2.resolve_neg().contiguous();
     const auto options = source.options();
     auto sums = torch::empty({static_cast<int64_t>(B) * grid.y * grid.x}, options);
     auto d_mu1 = grad_img1 ? torch::empty_like(source) : torch::Tensor();
